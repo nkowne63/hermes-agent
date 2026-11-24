@@ -241,20 +241,29 @@ _SUBAGENT_NOTIFY_NOTE = (
     "watchers prefer returning the fact (PR number, SHA) and letting the parent watch."
 )
 
-_YIELDED_NOTE = (
-    "The user sent a message while this command was running, so it was moved to the "
-    "background WITHOUT being killed and is still running. You will be notified when it "
-    "exits (notify_on_complete). Read the user's message and respond to it now; use "
-    "process(action='poll'|'wait'|'log', session_id=...) to check on this command."
+_YIELD_TAIL = (
+    "moved to the background WITHOUT being killed and is still running. Do NOT re-run it. "
+    "You will be notified when it exits (notify_on_complete) and can continue from its result "
+    "then; use process(action='poll'|'wait'|'log', session_id=...) to check on it meanwhile."
 )
+_YIELDED_NOTES = {
+    "user_message": "The user sent a message while this command was running, so it was "
+    + _YIELD_TAIL + " Read the user's message and respond to it now.",
+    "long_running": "This command ran longer than terminal.auto_background_after, so it was "
+    + _YIELD_TAIL + " Continue with other work or end the turn; do not block on it again with a "
+    "foreground sleep or polling loop.",
+    "timeout": "This command reached its timeout, so instead of being killed it was "
+    + _YIELD_TAIL + " If it is stuck rather than slow, stop it with process(action='kill', session_id=...).",
+}
 
 
 def yield_to_background_handler(
     *, command: str, env_type: str, cwd: Optional[str], effective_task_id: str,
     task_id: Optional[str], session_key: str,
 ):
-    """Build the ``yield_handler`` a foreground ``env.execute`` calls when the tool thread is
-    asked to yield (a user message arrived mid-command). Local backend only: the live Popen
+    """Build the ``yield_handler`` a foreground ``env.execute`` calls when the command must stop
+    blocking the tool thread (a user message arrived, it ran past auto_background_after, or it
+    reached its timeout). Local backend only: the live Popen
     is adopted by the process registry as a notify-on-complete background session and the
     partial output is returned to the model right away. Other backends return None (no
     adoptable host process) and the foreground wait continues."""

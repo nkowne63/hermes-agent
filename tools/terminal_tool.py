@@ -178,7 +178,7 @@ TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named 
 
 Use read_file, search_files, patch and write_file instead of cat/head/tail, grep/find/ls, sed/awk and echo/heredoc. Output is auto-truncated with the full text saved to a file; never pipe through head/tail to shorten it.
 
-Foreground (default) returns as soon as the command finishes. To wait a fixed time, run the wait in the foreground; never background a sleep or polling loop. Background is only for commands that must keep running after this call returns; health-check a server in a separate call and manage jobs with process_manage. When a command changes directory, trust the result's "cwd" instead of prefixing later commands with cd.
+Foreground (default) returns as soon as the command finishes. To wait a fixed time, run the wait in the foreground; never background a sleep or polling loop. A local foreground command still running after a few minutes, or reaching its timeout, is moved to the background without being killed (status "yielded_to_background"); you are notified when it exits, so do not re-run it. Background is only for commands that must keep running after this call returns; health-check a server in a separate call and manage jobs with process_manage. When a command changes directory, trust the result's "cwd" instead of prefixing later commands with cd.
 """
 
 # Environment lifecycle state.
@@ -852,6 +852,10 @@ def _get_env_config() -> dict[str, Any]:
         "host_cwd": host_cwd,
         "docker_mount_cwd_to_workspace": mount_docker_cwd,
         "timeout": _parse_env_var("TERMINAL_TIMEOUT", "180"),
+        # Local foreground commands still running after this many seconds move to a tracked
+        # notify-on-complete background process (0 disables). Keep it under the agent's 420 s
+        # per-tool ceiling (tools.sequential_call) so a long wait never hits that hard stop.
+        "auto_background_after": _parse_env_var("TERMINAL_AUTO_BACKGROUND_AFTER", "300"),
         "lifetime_seconds": _parse_env_var("TERMINAL_LIFETIME_SECONDS", "300"),
         # SSH-specific config
         "ssh_host": _tenv("TERMINAL_SSH_HOST", ""),
@@ -953,7 +957,9 @@ from tools.terminal_tool_guards import (
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
-from tools.terminal_tool_background import _YIELDED_NOTE, spawn_background_process, yield_to_background_handler
+from tools.terminal_tool_background import (
+    _YIELDED_NOTES, spawn_background_process, yield_to_background_handler,
+)
 from tools.terminal_tool_result import finalize_foreground_result
 
 
@@ -1331,9 +1337,12 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
 
 
 def _yield_kwargs(command: str, **ctx) -> dict:
-    """``env.execute`` kwargs enabling yield-to-background (local backend only)."""
+    """``env.execute`` kwargs enabling yield-to-background (local backend only): on a user
+    message, after ``terminal.auto_background_after`` seconds, and at the timeout."""
     handler = yield_to_background_handler(command=command, **ctx)
-    return {"yield_handler": handler} if handler is not None else {}
+    if handler is None:
+        return {}
+    return {"yield_handler": handler, "yield_after": _get_env_config()["auto_background_after"] or None}
 
 
 def _run_foreground(
@@ -1393,7 +1402,8 @@ def _run_foreground(
         return json.dumps({
             "output": result.get("output", ""), "exit_code": None, "error": None,
             "status": "yielded_to_background", "session_id": result["yielded_session_id"],
-            "pid": result.get("pid"), "notify_on_complete": True, "note": _YIELDED_NOTE,
+            "pid": result.get("pid"), "notify_on_complete": True, "yield_reason": result.get("yield_reason"),
+            "note": _YIELDED_NOTES[result.get("yield_reason") or "user_message"],
         }, ensure_ascii=False)
     if metered:
         record_terminal_outcome(command, env_type, result)

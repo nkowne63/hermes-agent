@@ -96,3 +96,22 @@ def test_yield_request_without_steer_leaves_foreground_wait_alone():
     finally:
         interrupt_mod.consume_yield(threading.current_thread().ident)
         env.cleanup()
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.parametrize(("auto_after", "timeout", "reason"), [("2", 90, "long_running"), ("0", 2, "timeout")])
+def test_long_or_timed_out_command_yields_to_background_alive(tmp_path, monkeypatch, auto_after, timeout, reason):
+    """A foreground wait past terminal.auto_background_after, or one reaching its timeout, is
+    handed to the background still running (not killed), so the agent never hits the per-tool
+    ceiling and resumes from the completion notification instead."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TERMINAL_AUTO_BACKGROUND_AFTER", auto_after)
+    t0 = time.monotonic()
+    r = json.loads(terminal_tool("echo started; sleep 60; echo done", task_id=f"auto-{reason}", timeout=timeout))
+    try:
+        assert time.monotonic() - t0 < 15
+        assert r["status"] == "yielded_to_background" and r["yield_reason"] == reason
+        assert r["exit_code"] is None and "started" in r["output"]
+        assert process_registry.poll(r["session_id"])["status"] == "running"
+    finally:
+        process_registry.kill_process(r["session_id"])

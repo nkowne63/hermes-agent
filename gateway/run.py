@@ -1996,6 +1996,7 @@ def _bridge_terminal_config_to_env(_terminal_cfg: dict) -> None:
         "timeout": "TERMINAL_TIMEOUT",
         "home_mode": "TERMINAL_HOME_MODE",
         "lifetime_seconds": "TERMINAL_LIFETIME_SECONDS",
+        "auto_background_after": "TERMINAL_AUTO_BACKGROUND_AFTER",
         "docker_image": "TERMINAL_DOCKER_IMAGE",
         "docker_forward_env": "TERMINAL_DOCKER_FORWARD_ENV",
         "modal_image": "TERMINAL_MODAL_IMAGE",

@@ -508,12 +508,15 @@ class BaseEnvironment(ABC):
     def _wait_for_process(
         self, proc: ProcessHandle, timeout: int = 120, *,
         bounded_capture: bool = False, watch_interrupt_tid: int | None = None,
-        output=None, yield_handler: Callable[[ProcessHandle, str], dict] | None = None) -> dict:
+        output=None, yield_handler: Callable[[ProcessHandle, str], dict] | None = None,
+        yield_after: float | None = None) -> dict:
         """Poll-based wait with interrupt checking and stdout draining (shared, not overridden).
-        ``yield_handler(proc, output_so_far)``: when the tool thread is asked to yield
-        (``tools.interrupt.request_yield`` — a user message arrived mid-command), the drain
-        thread is stopped, the still-running process is handed to the handler and its dict
-        is returned as the result; the process is NOT killed.
+        ``yield_handler(proc, output_so_far)``: the still-running process is handed to the handler
+        and its dict (plus ``yield_reason``) is returned as the result; the process is NOT killed.
+        It fires when the tool thread is asked to yield (``tools.interrupt.request_yield`` — a
+        user message arrived mid-command; reason ``user_message``), once the command has run
+        ``yield_after`` seconds (reason ``long_running``), or at ``timeout`` instead of killing
+        (reason ``timeout``). A failed handoff falls back to waiting, or to the kill at timeout.
         ``bounded_capture=True`` (foreground terminal-tool path only) retains at most
         ``tool_output.max_bytes`` in a head/tail window so a verbose subprocess cannot OOM the
         process; the default keeps full fidelity for internal consumers. Fires the activity
@@ -546,6 +549,7 @@ class BaseEnvironment(ABC):
             # Adaptive poll: start at 5ms so fast commands return in ~6ms, back
             # off exponentially toward 200ms so long builds don't pay poll CPU.
             _poll_sleep = 0.005
+            yield_at = _now + yield_after if yield_handler is not None and yield_after else None
             while proc.poll() is None:
                 trace.iterations += 1
                 if is_interrupted() or is_thread_interrupted(watch_interrupt_tid):
@@ -553,20 +557,30 @@ class BaseEnvironment(ABC):
                     _kill_and_join()
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
-                if yield_handler is not None and consume_yield(watch_interrupt_tid):
+                now = time.monotonic()
+                reason = None
+                if yield_handler is not None:
+                    if consume_yield(watch_interrupt_tid):
+                        reason = "user_message"
+                    elif yield_at is not None and now >= yield_at:
+                        reason = "long_running"
+                    elif now > deadline:
+                        reason = "timeout"
+                if reason is not None:
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
                         handed = yield_handler(proc, output.render())
                     except Exception:
-                        logger.warning("yield-to-background handoff failed; continuing to wait", exc_info=True)
+                        logger.warning("yield-to-background handoff failed (%s); continuing", reason, exc_info=True)
                         handed = None
                     if handed is not None:
                         output.close_spill()
-                        return handed
+                        return {**handed, "yield_reason": reason}
+                    yield_at = None  # a failed long-running handoff is not retried every tick
                     drain_stop.clear()
                     drain_thread = _start_drain_thread(proc, output, drain_stop)
-                if time.monotonic() > deadline:
+                if now > deadline:
                     trace.timed_out()
                     _kill_and_join()
                     rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
@@ -675,7 +689,8 @@ class BaseEnvironment(ABC):
         stdin_data: str | None = None,
         rewrite_compound_background: bool = True,
         bounded_capture: bool = False,
-        yield_handler: Callable[[ProcessHandle, str], dict] | None = None) -> dict:
+        yield_handler: Callable[[ProcessHandle, str], dict] | None = None,
+        yield_after: float | None = None) -> dict:
         """Execute a command, return {"output": str, "returncode": int}. ``bounded_capture=True``
         caps retention at ``tool_output.max_bytes`` WHILE draining; only the foreground terminal
         tool may set it — internal full-fidelity consumers (file-op ``cat`` reads feeding the
@@ -685,7 +700,7 @@ class BaseEnvironment(ABC):
 
         ``bounded_capture=True`` caps stdout/stderr retention at ``tool_output.max_bytes`` WHILE the stream
         is drained (head/tail window) instead of holding the full output in memory (#64435).
-        See #94285.
+        See #94285. ``yield_handler``/``yield_after``: see ``_wait_for_process``.
         """
         self._before_execute()
 
@@ -736,7 +751,8 @@ class BaseEnvironment(ABC):
                 return self._wait_for_process(
                     spawned, timeout=effective_timeout, bounded_capture=bounded_capture,
                     watch_interrupt_tid=parent_tid, output=output,
-                    **({"yield_handler": yield_handler} if yield_handler is not None else {}))
+                    **({"yield_handler": yield_handler, "yield_after": yield_after}
+                       if yield_handler is not None else {}))
             finally:
                 with _live_foreground_cond:
                     _live_foreground.pop(id(spawned), None)
